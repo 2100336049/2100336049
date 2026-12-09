@@ -1,4 +1,4 @@
-# DragonAssistant（DragonAssistant）
+# DragonAssistant（DragonAssistant）测试版本 具体以实际体验为准很多功能暂不支持只对聊天对话进行了详细测试
 
 一个以语音为主要入口，支持自然语言交互、云端与本地模型、长期记忆、联网查询、日程管理和有限设备控制的 Android 个人智能管家。
 
