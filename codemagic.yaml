@@ -1,0 +1,221 @@
+# DragonAssistant CI - Codemagic
+# 文件名: codemagic.yaml
+# 放置于项目根目录，在 Codemagic 网页界面导入
+# 支持 Codemagic 云端构建 (macOS/Linux) + 测试分发
+
+workflows:
+  # ---------- 通用环境变量 ----------
+  environment:
+    groups:
+      - keystore_credentials  # 在 Codemagic UI 中配置为 Environment Variable Group
+    vars:
+      JAVA_VERSION: "17"
+      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true'
+    xcode: latest
+    flutter: none
+
+  # ---------- 构建脚本 ----------
+  scripts:
+    - name: Setup Keystore (Release)
+      script: |
+        if [ -n "$KEYSTORE_BASE64" ]; then
+          echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+          cat > keystore.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          EOF
+        fi
+      # 仅 Release 时运行
+      run_always: false
+      condition: '"${BUILD_TYPE}" == "release"'
+
+    - name: Build APK
+      script: |
+        ./gradlew assemble${FLAVOR}${BUILD_TYPE} --no-daemon --stacktrace
+
+  # ---------- 工作流 ----------
+  workflows:
+    # ---------- Play Debug ----------
+    play-debug:
+      name: Play Debug
+      instance_type: linux_arm  # 或 mac_mini_m1
+      max_build_duration: 30
+      environment:
+        vars:
+          FLAVOR: "play"
+          BUILD_TYPE: "debug"
+      scripts:
+        - name: Build APK
+          script: ./gradlew assemblePlayDebug --no-daemon --stacktrace
+      artifacts:
+        - app/build/outputs/apk/play/debug/*.apk
+      publishing:
+        email:
+          recipients:
+            - team@dragonassistant.com
+          notify: true
+
+    # ---------- ThirdParty Debug ----------
+    thirdparty-debug:
+      name: ThirdParty Debug
+      instance_type: linux_arm
+      max_build_duration: 30
+      environment:
+        vars:
+          FLAVOR: "thirdParty"
+          BUILD_TYPE: "debug"
+      scripts:
+        - name: Build APK
+          script: ./gradlew assembleThirdPartyDebug --no-daemon --stacktrace
+      artifacts:
+        - app/build/outputs/apk/thirdParty/debug/*.apk
+
+    # ---------- Play Release ----------
+    play-release:
+      name: Play Release
+      instance_type: linux_arm
+      max_build_duration: 45
+      environment:
+        vars:
+          FLAVOR: "play"
+          BUILD_TYPE: "release"
+      scripts:
+        - name: Setup Keystore
+          script: |
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+              cat > keystore.properties <<EOF
+              storePassword=$KEYSTORE_PASSWORD
+              keyPassword=$KEY_PASSWORD
+              keyAlias=$KEY_ALIAS
+              EOF
+            fi
+        - name: Build Release
+          script: ./gradlew assemblePlayRelease --no-daemon --stacktrace
+      artifacts:
+        - app/build/outputs/apk/play/release/*.apk
+      publishing:
+        email:
+          recipients:
+            - team@dragonassistant.com
+          notify: true
+
+    # ---------- ThirdParty Release ----------
+    thirdparty-release:
+      name: ThirdParty Release
+      instance_type: linux_arm
+      max_build_duration: 45
+      environment:
+        vars:
+          FLAVOR: "thirdParty"
+          BUILD_TYPE: "release"
+      scripts:
+        - name: Setup Keystore
+          script: |
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+              cat > keystore.properties <<EOF
+              storePassword=$KEYSTORE_PASSWORD
+              keyPassword=$KEY_PASSWORD
+              keyAlias=$KEY_ALIAS
+              EOF
+            fi
+        - name: Build Release
+          script: ./gradlew assembleThirdPartyRelease --no-daemon --stacktrace
+      artifacts:
+        - app/build/outputs/apk/thirdParty/release/*.apk
+      publishing:
+        email:
+          recipients:
+            - team@dragonassistant.com
+          notify: true
+
+    # ---------- 合规检查 ----------
+    compliance-check:
+      name: Compliance Check (Play)
+      instance_type: linux_arm
+      max_build_duration: 15
+      environment:
+        vars:
+          FLAVOR: "play"
+          BUILD_TYPE: "debug"
+      scripts:
+        - name: Build for Check
+          script: ./gradlew assemblePlayDebug --no-daemon --stacktrace
+        - name: Verify Compliance
+          script: |
+            set -euo pipefail
+            APK=$(find . -name "app-play-debug.apk" | head -1)
+            if [ ! -f "$APK" ]; then
+              echo "❌ Play debug APK not found"
+              exit 1
+            fi
+            unzip -q "$APK" -d apk_out
+            if grep -qi "accessibilityservice" apk_out/AndroidManifest.xml; then
+              echo "❌ FAIL: Play variant contains accessibilityservice"
+              exit 1
+            fi
+            if grep -r "DragonAccessibilityService" apk_out/ 2>/dev/null; then
+              echo "❌ FAIL: Play variant contains DragonAccessibilityService"
+              exit 1
+            fi
+            echo "✅ Play variant clean"
+      # 仅在 PR/合并时运行
+      triggering:
+        events:
+          - pull_request
+          - push
+        branch_patterns:
+          - main
+          - master
+
+    # ---------- 自动发布 ----------
+    release:
+      name: Auto Release
+      instance_type: linux_arm
+      max_build_duration: 60
+      environment:
+        vars:
+          FLAVOR: "play"
+          BUILD_TYPE: "release"
+      triggering:
+        events:
+          - tag
+        tag_patterns:
+          - "v*"
+      scripts:
+        - name: Build All Variants
+          script: ./gradlew assemblePlayDebug assembleThirdPartyDebug assemblePlayRelease assembleThirdPartyRelease --no-daemon --stacktrace
+        - name: Prepare Release Assets
+          script: |
+            mkdir -p release_assets
+            find . -name "*.apk" -type f | while read apk; do
+              flavor=$(echo "$apk" | sed -n 's/.*\/\(play\|thirdParty\)\/\(debug\|release\)\/.*/\1-\2/p')
+              base=$(basename "$apk" .apk)
+              new_name="dragonassistant-${flavor}-${base}.apk"
+              cp "$apk" "release_assets/${new_name}"
+            done
+            ls -la release_assets/
+      artifacts:
+        - release_assets/*.apk
+      publishing:
+        github:
+          tag: '${Codemagic_BUILD_TAG}'
+          title: 'DragonAssistant ${Codemagic_BUILD_TAG}'
+          description: |
+            ## DragonAssistant ${Codemagic_BUILD_TAG}
+            
+            ### 📦 变体说明
+            - **play-debug/play-release**: Google Play 合规版，无无障碍服务
+            - **thirdParty-debug/thirdParty-release**: 侧载/第三方商店版，含完整无障碍控制
+            
+            ### 🔧 核心功能
+            - 语音唤醒 + sherpa.onnx INT8 ASR
+            - ML Kit OCR 多模态上下文
+            - FunctionGemma 270M 本地工具分诊
+            - 长期记忆向量召回 (HashingEmbedding)
+            - Termux HTTP/WebSocket 桥接
+            - 文档生成 (PPTX/DOCX/XLSX)
+          artifacts:
+            - app/build/outputs/apk/**/*.apk

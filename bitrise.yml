@@ -1,0 +1,166 @@
+# DragonAssistant CI - Bitrise.io
+# 在 Bitrise.io 网页界面导入此 yaml，或保存为 bitrise.yml 放在项目根目录
+# 通过 Bitrise CLI 运行: `bitrise run build-play-debug`
+
+format_version: '11'
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: android
+
+workflows:
+  # ---------- 公共准备 ----------
+  _setup:
+    steps:
+      - activate-ssh-key@4:
+          run_if: '{{getenv "BITRISEIO_SSH_KEY_URL" | ne ""}}'
+      - git-clone@6: {}
+      - cache-pull@2: {}
+      - install-missing-android-tools@2:
+          inputs:
+            - gradlew_path: "$PROJECT_LOCATION/gradlew"
+      - change-android-versioncode-and-versionname@1:
+          inputs:
+            version_code_file_path: "$PROJECT_LOCATION/app/build.gradle.kts"
+            version_code_offset: 0
+      - cache-push@2: {}
+
+  # ---------- Play Debug ----------
+  build-play-debug:
+    before_run:
+      - _setup
+    steps:
+      - gradle-runner@2:
+          title: Assemble Play Debug
+          inputs:
+            - gradlew_path: "$PROJECT_LOCATION/gradlew"
+            - gradle_task: "assemblePlayDebug"
+            - gradle_options: "--no-daemon -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+      - deploy-to-bitrise-io@2: {}
+
+  # ---------- ThirdParty Debug ----------
+  build-thirdparty-debug:
+    before_run:
+      - _setup
+    steps:
+      - gradle-runner@2:
+          title: Assemble ThirdParty Debug
+          inputs:
+            - gradlew_path: "$PROJECT_LOCATION/gradlew"
+            gradle_task: "assembleThirdPartyDebug"
+            gradle_options: "--no-daemon -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+      - deploy-to-bitrise-io@2: {}
+
+  # ---------- Play Release ----------
+  build-play-release:
+    before_run:
+      - _setup
+    envs:
+      - opts:
+          is_expand: false
+        KEYSTORE_BASE64: "$KEYSTORE_BASE64"
+        KEYSTORE_PASSWORD: "$KEYSTORE_PASSWORD"
+        KEY_ALIAS: "$KEY_ALIAS"
+        KEY_PASSWORD: "$KEY_PASSWORD"
+    steps:
+      - script@1:
+          title: Decode Keystore
+          inputs:
+            - content: |
+                #!/bin/bash
+                set -euo pipefail
+                echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+                cat > keystore.properties <<EOF
+                storePassword=$KEYSTORE_PASSWORD
+                keyPassword=$KEY_PASSWORD
+                keyAlias=$KEY_ALIAS
+                EOF
+      - gradle-runner@2:
+          title: Assemble Play Release
+          inputs:
+            gradlew_path: "$PROJECT_LOCATION/gradlew"
+            gradle_task: "assemblePlayRelease"
+            gradle_options: "--no-daemon -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+      - deploy-to-bitrise-io@2: {}
+
+  # ---------- ThirdParty Release ----------
+  build-thirdparty-release:
+    before_run:
+      - _setup
+    envs:
+      - opts:
+          is_expand: false
+        KEYSTORE_BASE64: "$KEYSTORE_BASE64"
+        KEYSTORE_PASSWORD: "$KEYSTORE_PASSWORD"
+        KEY_ALIAS: "$KEY_ALIAS"
+        KEY_PASSWORD: "$KEY_PASSWORD"
+    steps:
+      - script@1:
+          title: Decode Keystore
+          inputs:
+            content: |
+              #!/bin/bash
+              set -euo pipefail
+              echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+              cat > keystore.properties <<EOF
+              storePassword=$KEYSTORE_PASSWORD
+              keyPassword=$KEY_PASSWORD
+              keyAlias=$KEY_ALIAS
+              EOF
+      - gradle-runner@2:
+          title: Assemble ThirdParty Release
+          inputs:
+            gradlew_path: "$PROJECT_LOCATION/gradlew"
+            gradle_task: "assembleThirdPartyRelease"
+            gradle_options: "--no-daemon -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+      - deploy-to-bitrise-io@2: {}
+
+  # ---------- 合规检查 ----------
+  compliance-check:
+    before_run:
+      - _setup
+    steps:
+      - script@1:
+          title: Verify Play Variant Clean
+          inputs:
+            content: |
+              #!/bin/bash
+              set -euo pipefail
+              APK=$(find . -name "app-play-debug.apk" | head -1)
+              if [ ! -f "$APK" ]; then
+                echo "Play debug APK not found"
+                exit 1
+              fi
+              unzip -q "$APK" -d apk_out
+              if grep -qi "accessibilityservice" apk_out/AndroidManifest.xml; then
+                echo "❌ Play variant contains accessibilityservice - FAIL"
+                exit 1
+              fi
+              if grep -r "DragonAccessibilityService" apk_out/ 2>/dev/null; then
+                echo "❌ Play variant contains DragonAccessibilityService - FAIL"
+                exit 1
+              fi
+              echo "✅ Play variant clean - no accessibilityservice or DragonAccessibilityService"
+      - deploy-to-bitrise-io@2: {}
+
+  # ---------- 全量构建 ----------
+  build-all:
+    before_run:
+      - _setup
+    after_run:
+      - build-play-debug
+      - build-thirdparty-debug
+      - build-play-release
+      - build-thirdparty-release
+      - compliance-check
+
+app:
+  envs:
+    - opts:
+        is_expand: false
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8 -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true"
+    - opts:
+        is_expand: false
+      JAVA_VERSION: "17"
+
+meta:
+  bitrise-cli-version: "1.48.0"
+  generated-by: "DragonAssistant CI Generator"

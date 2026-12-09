@@ -1,0 +1,27 @@
+# Gradle / Android Studio
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 签名材料：只保存在本机 / CI Secret，绝不进版本库
+keystore.properties
+*.keystore
+*.jks
+
+# 模型文件太大，不进版本库
+app/src/main/assets/models/*.onnx
+app/src/main/assets/models/*.tar.bz2
+.model_archives/*.gguf
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 本地发布产物 / 校验文件（由 scripts/build_release.ps1 生成）
+dist/
+verify_sig_play.txt

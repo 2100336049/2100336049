@@ -1,0 +1,269 @@
+# DragonAssistant CI - GitLab CI
+# 放置于项目根目录 .gitlab-ci.yml
+# 支持 GitLab.com 共享 Runner 或自托管 Runner (需 Docker + JDK 17)
+
+variables:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8 -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true"
+  GRADLE_VERSION: "9.8.2"
+  JAVA_VERSION: "17"
+  ANDROID_SDK_ROOT: "/opt/android-sdk"
+  # Release 签名所需（在 GitLab CI/CD Variables 中配置为 Protected & Masked）
+  # KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+
+stages:
+  - prepare
+  - build
+  - compliance
+  - release
+  - cleanup
+
+# ---------- 缓存策略 ----------
+cache:
+  key: "${CI_PROJECT_NAME_SLUG}-gradle-${CI_COMMIT_REF_SLUG}"
+  paths:
+    - .gradle/caches/
+    - .gradle/wrapper/
+  policy: pull-push
+
+# ---------- 全局 before_script ----------
+before_script:
+  - echo "CI_COMMIT_SHA: $CI_COMMIT_SHA"
+  - echo "CI_COMMIT_REF_NAME: $CI_COMMIT_REF_NAME"
+  - echo "JAVA_HOME: $JAVA_HOME"
+  - java -version
+  - ./gradlew --version
+
+# ============================================================
+# Stage: prepare
+# ============================================================
+prepare:
+  stage: prepare
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  script:
+    - ./gradlew --version
+    - ./gradlew dependencies --configuration releaseRuntimeClasspath --write-locks
+  artifacts:
+    reports:
+      dependencies: app/build/dependency-report.txt
+    expire_in: 1 week
+
+# ============================================================
+# Stage: build - 矩阵构建
+# ============================================================
+.build_template: &build_definition
+  stage: build
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  timeout: 45m
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+  artifacts:
+    paths:
+      - app/build/outputs/apk/**/*.apk
+    expire_in: 30 days
+  before_script:
+    - *before_script
+
+build_play_debug:
+  <<: *build_definition
+  variables:
+    FLAVOR: play
+    BUILD_TYPE: debug
+  script:
+    - ./gradlew testPlayDebugUnitTest assemblePlayDebug --no-daemon $GRADLE_OPTS --stacktrace
+  artifacts:
+    paths:
+      - app/build/outputs/apk/play/debug/*.apk
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_TAG
+
+build_thirdparty_debug:
+  <<: *build_definition
+  variables:
+    FLAVOR: thirdParty
+    BUILD_TYPE: debug
+  script:
+    - ./gradlew testThirdPartyDebugUnitTest assembleThirdPartyDebug --no-daemon $GRADLE_OPTS --stacktrace
+  artifacts:
+    paths:
+      - app/build/outputs/apk/thirdParty/debug/*.apk
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_TAG
+
+build_play_release:
+  <<: *build_definition
+  variables:
+    FLAVOR: play
+    BUILD_TYPE: release
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  before_script:
+    - *before_script
+    - |
+      if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+        echo "ERROR: Release signing secrets not configured in CI/CD Variables"
+        exit 1
+      fi
+      echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+      cat > keystore.properties <<EOF
+      storePassword=$KEYSTORE_PASSWORD
+      keyPassword=$KEY_PASSWORD
+      keyAlias=$KEY_ALIAS
+      EOF
+  script:
+    - ./gradlew testPlayReleaseUnitTest assemblePlayRelease --no-daemon $GRADLE_OPTS --stacktrace
+  artifacts:
+    paths:
+      - app/build/outputs/apk/play/release/*.apk
+    expire_in: 90 days
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+      when: manual
+
+build_thirdparty_release:
+  <<: *build_definition
+  variables:
+    FLAVOR: thirdParty
+    BUILD_TYPE: release
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  before_script:
+    - *before_script
+    - |
+      if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+        echo "ERROR: Release signing secrets not configured in CI/CD Variables"
+        exit 1
+      fi
+      echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+      cat > keystore.properties <<EOF
+      storePassword=$KEYSTORE_PASSWORD
+      keyPassword=$KEY_PASSWORD
+      keyAlias=$KEY_ALIAS
+      EOF
+  script:
+    - ./gradlew testThirdPartyReleaseUnitTest assembleThirdPartyRelease --no-daemon $GRADLE_OPTS --stacktrace
+  artifacts:
+    paths:
+      - app/build/outputs/apk/thirdParty/release/*.apk
+    expire_in: 90 days
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+      when: manual
+
+# ============================================================
+# Stage: compliance - 合规检查 (仅 Play 变体)
+# ============================================================
+compliance_check:
+  stage: compliance
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  needs:
+    - job: build_play_debug
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      APK=$(find . -name "app-play-debug.apk" | head -1)
+      if [ ! -f "$APK" ]; then
+        echo "❌ Play debug APK not found"
+        exit 1
+      fi
+      echo "🔍 检查 Play 变体合规性..."
+      unzip -q "$APK" -d apk_out
+      if grep -qi "accessibilityservice" apk_out/AndroidManifest.xml; then
+        echo "❌ FAIL: Play variant contains accessibilityservice declaration"
+        exit 1
+      fi
+      if grep -r "DragonAccessibilityService" apk_out/ 2>/dev/null; then
+        echo "❌ FAIL: Play variant contains DragonAccessibilityService class"
+        exit 1
+      fi
+      if grep -r "android.permission.BIND_ACCESSIBILITY_SERVICE" apk_out/ 2>/dev/null; then
+        echo "❌ FAIL: Play variant contains BIND_ACCESSIBILITY_SERVICE permission"
+        exit 1
+      fi
+      echo "✅ Play variant clean - no accessibilityservice references"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_TAG
+
+# ============================================================
+# Stage: release - 自动创建 GitLab Release
+# ============================================================
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs:
+    - job: build_play_debug
+      artifacts: true
+    - job: build_thirdparty_debug
+      artifacts: true
+    - job: build_play_release
+      artifacts: true
+      optional: true
+    - job: build_thirdparty_release
+      artifacts: true
+      optional: true
+  script:
+    - |
+      echo "Creating release assets..."
+      mkdir -p release_assets
+      # 复制所有 APK 到发布目录并重命名
+      find . -name "*.apk" -type f | while read apk; do
+        # 从路径提取 flavor 和 buildType
+        flavor=$(echo "$apk" | sed -n 's/.*\/\(play\|thirdParty\)\/\(debug\|release\)\/.*/\1-\2/p')
+        base=$(basename "$apk" .apk)
+        new_name="dragonassistant-${flavor}-${base}.apk"
+        cp "$apk" "release_assets/${new_name}"
+        echo "  -> ${new_name}"
+      done
+      ls -la release_assets/
+  assets:
+    links:
+      - name: "DragonAssistant Play Debug"
+        url: "${CI_JOB_URL}/artifacts/app/build/outputs/apk/play/debug/app-play-debug.apk"
+      - name: "DragonAssistant ThirdParty Debug"
+        url: "${CI_JOB_URL}/artifacts/app/build/outputs/apk/thirdParty/debug/app-thirdParty-debug.apk"
+      - name: "DragonAssistant Play Release"
+        url: "${CI_JOB_URL}/artifacts/app/build/outputs/apk/play/release/app-play-release.apk"
+      - name: "DragonAssistant ThirdParty Release"
+        url: "${CI_JOB_URL}/artifacts/app/build/outputs/apk/thirdParty/release/app-thirdParty-release.apk"
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# ============================================================
+# 清理阶段
+# ============================================================
+cleanup:
+  stage: cleanup
+  image: gradle:${GRADLE_VERSION}-jdk${JAVA_VERSION}
+  script:
+    - ./gradlew clean --no-daemon $GRADLE_OPTS || true
+    - rm -rf .gradle/caches/build-cache-* || true
+  when: always
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+
+# ============================================================
+# 仅允许 main/master 分支和 tag 触发完整流水线
+# ============================================================
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "pipeline"
+      when: never
+    - when: never

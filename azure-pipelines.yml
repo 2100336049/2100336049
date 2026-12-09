@@ -1,0 +1,278 @@
+# DragonAssistant CI - Azure Pipelines
+# 放置于项目根目录 azure-pipelines.yml
+# 支持 Microsoft 托管 Agent (ubuntu-latest) 或自托管 Agent
+
+trigger:
+  branches:
+    include:
+      - main
+      - master
+  tags:
+    include:
+      - v*
+
+pr:
+  branches:
+    include:
+      - main
+      - master
+
+variables:
+  GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true'
+  JAVA_VERSION: '17'
+  GRADLE_VERSION: '9.8.2'
+
+stages:
+# ============================================================
+# Stage: Build - 矩阵构建
+# ============================================================
+- stage: Build
+  displayName: 'Build APKs'
+  jobs:
+  - job: BuildMatrix
+    displayName: 'Build Matrix'
+    pool:
+      vmImage: 'ubuntu-latest'
+    strategy:
+      matrix:
+        playDebug:
+          flavor: 'play'
+          buildType: 'debug'
+          task: 'assemblePlayDebug'
+          testTask: 'testPlayDebugUnitTest'
+        thirdPartyDebug:
+          flavor: 'thirdParty'
+          buildType: 'debug'
+          task: 'assembleThirdPartyDebug'
+          testTask: 'testThirdPartyDebugUnitTest'
+        playRelease:
+          flavor: 'play'
+          buildType: 'release'
+          task: 'assemblePlayRelease'
+          testTask: 'testPlayReleaseUnitTest'
+        thirdPartyRelease:
+          flavor: 'thirdParty'
+          buildType: 'release'
+          task: 'assembleThirdPartyRelease'
+          testTask: 'testThirdPartyReleaseUnitTest'
+    timeoutInMinutes: 45
+    variables:
+      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true'
+      FLAVOR: $(flavor)
+      BUILD_TYPE: $(buildType)
+    steps:
+    - checkout: self
+      clean: true
+      fetchDepth: 0
+
+    - task: Gradle@3
+      displayName: 'Setup Gradle'
+      inputs:
+        gradleWrapperFile: 'gradlew'
+        gradleOptions: '$(GRADLE_OPTS)'
+        tasks: 'help'
+        publishJUnitResults: false
+
+    - task: Cache@2
+      displayName: 'Cache Gradle'
+      inputs:
+        key: 'gradle | "$(Agent.OS)" | gradle/wrapper/gradle-wrapper.properties | app/build.gradle.kts'
+        restoreKeys: |
+          gradle | "$(Agent.OS)" | gradle/wrapper/gradle-wrapper.properties
+          gradle | "$(Agent.OS)"
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+      displayName: 'Cache Gradle'
+
+    - task: Bash@3
+      displayName: 'Decode Keystore (Release)'
+      condition: eq(variables['BUILD_TYPE'], 'release')
+      env:
+        KEYSTORE_BASE64: $(KEYSTORE_BASE64)
+        KEYSTORE_PASSWORD: $(KEYSTORE_PASSWORD)
+        KEY_ALIAS: $(KEY_ALIAS)
+        KEY_PASSWORD: $(KEY_PASSWORD)
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -euo pipefail
+          echo "$KEYSTORE_BASE64" | base64 -d > dragon.keystore
+          cat > keystore.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          EOF
+
+    - task: Gradle@3
+      displayName: 'Build $(flavor)$(buildType)'
+      inputs:
+        gradleWrapperFile: 'gradlew'
+        tasks: '$(testTask) $(task)'
+        gradleOptions: '$(GRADLE_OPTS) --no-daemon --stacktrace'
+        publishJUnitResults: false
+      env:
+        FLAVOR: $(flavor)
+        BUILD_TYPE: $(buildType)
+        GRADLE_OPTS: $(GRADLE_OPTS)
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish APK Artifacts'
+      inputs:
+        PathtoPublish: 'app/build/outputs/apk/$(flavor)/$(buildType)'
+        ArtifactName: 'app-$(flavor)-$(buildType)'
+        publishLocation: 'Container'
+
+  # ------------------------------------------------------------
+  # Stage: Compliance Check (Play Variant Only)
+  # ------------------------------------------------------------
+- stage: Compliance
+  displayName: 'Compliance Check (Play Variant)'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: ComplianceCheck
+    displayName: 'Compliance Check (Play Variant)'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - download: current
+      artifact: 'app-play-debug'
+      displayName: 'Download Play Debug APK'
+
+    - task: Bash@3
+      displayName: 'Verify Play Manifest Clean'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -euo pipefail
+          APK=$(find $(Pipeline.Workspace) -name "app-play-debug.apk" | head -1)
+          if [ ! -f "$APK" ]; then
+            echo "❌ Play debug APK not found"
+            exit 1
+          fi
+          echo "🔍 Checking Play variant compliance..."
+          unzip -q "$APK" -d apk_out
+          
+          # Check 1: No accessibilityservice declaration
+          if grep -qi "accessibilityservice" apk_out/AndroidManifest.xml; then
+            echo "❌ FAIL: Play variant contains accessibilityservice declaration"
+            exit 1
+          fi
+          
+          # Check 2: No DragonAccessibilityService class
+          if grep -r "DragonAccessibilityService" apk_out/ 2>/dev/null; then
+            echo "❌ FAIL: Play variant contains DragonAccessibilityService class"
+            exit 1
+          fi
+          
+          # Check 3: No BIND_ACCESSIBILITY_SERVICE permission
+          if grep -r "android.permission.BIND_ACCESSIBILITY_SERVICE" apk_out/ 2>/dev/null; then
+            echo "❌ FAIL: Play variant contains BIND_ACCESSIBILITY_SERVICE permission"
+            exit 1
+          fi
+          
+          echo "✅ Play variant clean - no accessibilityservice references"
+
+# ------------------------------------------------------------
+# Stage: Release - 创建 GitHub Release / Azure DevOps Release
+# ------------------------------------------------------------
+- stage: Release
+  displayName: 'Create Release'
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/tags/'))
+  dependsOn:
+    - Build
+    - Compliance
+  jobs:
+  - job: CreateRelease
+    displayName: 'Create Release Assets'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - download: current
+      artifact: 'app-play-debug'
+      displayName: 'Download Play Debug'
+    - download: current
+      artifact: 'app-thirdParty-debug'
+      displayName: 'Download ThirdParty Debug'
+    - download: current
+      artifact: 'app-play-release'
+      displayName: 'Download Play Release'
+      condition: succeeded()
+    - download: current
+      artifact: 'app-thirdParty-release'
+      displayName: 'Download ThirdParty Release'
+      condition: succeeded()
+
+    - task: Bash@3
+      displayName: 'Create Release Assets'
+      inputs:
+        targetType: 'inline'
+        script: |
+          mkdir -p release_assets
+          find $(Pipeline.Workspace) -name "*.apk" -type f | while read apk; do
+            flavor=$(echo "$apk" | sed -n 's/.*\/\(play\|thirdParty\)\/\(debug\|release\)\/.*/\1-\2/p')
+            base=$(basename "$apk" .apk)
+            new_name="dragonassistant-${flavor}-${base}.apk"
+            cp "$apk" "release_assets/${new_name}"
+            echo "  -> ${new_name}"
+          done
+          ls -la release_assets/
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Release Assets'
+      inputs:
+        PathtoPublish: 'release_assets'
+        ArtifactName: 'release-assets'
+        publishLocation: 'Container'
+
+# ------------------------------------------------------------
+# Variables & Triggers
+# ------------------------------------------------------------
+variables:
+  GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true'
+  JAVA_VERSION: '17'
+
+trigger:
+  branches:
+    include:
+      - main
+      - master
+  tags:
+    include:
+      - v*
+
+pr:
+  branches:
+    include:
+      - main
+      - master
+
+# ------------------------------------------------------------
+# Pipeline Resources (Keystore as Secure File)
+# ------------------------------------------------------------
+resources:
+  repositories:
+    - repository: self
+      type: git
+
+# ------------------------------------------------------------
+# Pipeline Permissions
+# ------------------------------------------------------------
+# 需要在 Pipeline 设置中授予：
+# - Allow scripts to access the OAuth token (for Release 创建)
+# - Allow scripts to access the OAuth token (for Release 创建)
+
+# ------------------------------------------------------------
+# Pipeline Secrets (在 Azure DevOps Library 中配置为 Secret Variables)
+# ------------------------------------------------------------
+# KEYSTORE_BASE64: $(KEYSTORE_BASE64)
+# KEYSTORE_PASSWORD: $(KEYSTORE_PASSWORD)
+# KEY_ALIAS: $(KEY_ALIAS)
+# KEY_PASSWORD: $(KEY_PASSWORD)
+#
+# 在 Pipeline Variables 中添加为 Secret:
+# - KEYSTORE_BASE64 (base64 编码的 keystore 文件)
+# - KEYSTORE_PASSWORD (keystore 密码)
+# - KEY_ALIAS (密钥别名)
+# - KEY_PASSWORD (key 密码)
